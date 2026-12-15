@@ -4,12 +4,11 @@ import pandas as pd
 import numpy as np
 import requests
 import plotly.graph_objects as go
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 st.set_page_config(
     page_title="AI Crypto Scalping Lab",
-    page_icon="🚀",
+    page_icon="📊",
     layout="wide"
 )
 
@@ -21,9 +20,11 @@ COINS = [
     "HBAR", "OP", "ARB", "INJ", "APT"
 ]
 
-# -------------------------
-# تخزين بيانات الجلسة
-# -------------------------
+API_URL = "https://api.exchange.coinbase.com"
+
+# -----------------------------
+# Session state initialization
+# -----------------------------
 
 defaults = {
     "previous_signals": {},
@@ -35,59 +36,79 @@ defaults = {
 
 for key, value in defaults.items():
     if key not in st.session_state:
-        st.session_state[key] = value.copy()
+        st.session_state[key] = (
+            value.copy() if isinstance(value, (dict, list))
+            else value
+        )
 
-st.title("🚀 AI Crypto Scalping Lab")
-st.caption("مختبر تحليل وسكالبينغ تجريبي دون تداول حقيقي")
-
-# -------------------------
-# إعداد حجم الصفقة الافتراضية
-# -------------------------
-
-paper_size = st.number_input(
-    "حجم الصفقة الافتراضية بالدولار",
-    min_value=10.0,
-    max_value=10000.0,
-    value=100.0,
-    step=10.0
-)
-
-# -------------------------
-# جلب بيانات Coinbase
-# -------------------------
+# -----------------------------
+# Data collection
+# -----------------------------
 
 @st.cache_data(ttl=60)
-def get_candles(coin, refresh_key=0):
-    url = (
-        "https://api.exchange.coinbase.com/"
-        f"products/{coin}-USD/candles"
-    )
+def get_market_data(coin):
+    url = f"{API_URL}/products/{coin}-USD/candles"
 
-    response = requests.get(
-        url,
-        params={"granularity": 300},
-        headers={"User-Agent": "CryptoLab/1.0"},
-        timeout=15
-    )
+    params = {
+        "granularity": 300
+    }
 
-    response.raise_for_status()
-    data = response.json()
+    headers = {
+        "User-Agent": "Crypto-Scalping-Lab"
+    }
 
-    if not data or len(data) < 30:
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers=headers,
+            timeout=15
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        if not isinstance(data, list) or len(data) < 30:
+            return None
+
+        df = pd.DataFrame(
+            data,
+            columns=[
+                "time", "low", "high",
+                "open", "close", "volume"
+            ]
+        )
+
+        df = df.sort_values("time").reset_index(drop=True)
+
+        for column in [
+            "low", "high", "open", "close", "volume"
+        ]:
+            df[column] = pd.to_numeric(
+                df[column], errors="coerce"
+            )
+
+        df["time"] = pd.to_datetime(
+            df["time"], unit="s", utc=True
+        )
+
+        df = df.dropna()
+
+        if len(df) < 30:
+            return None
+
+        return df
+
+    except Exception:
         return None
 
-    df = pd.DataFrame(
-        data,
-        columns=[
-            "time", "low", "high",
-            "open", "close", "volume"
-        ]
-    )
 
-    df = df.sort_values("time").reset_index(drop=True)
+# -----------------------------
+# Technical indicators
+# -----------------------------
 
-    for col in ["low", "high", "open", "close", "volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+def calculate_indicators(df):
+    df = df.copy()
 
     df["EMA9"] = df["close"].ewm(
         span=9, adjust=False
@@ -98,15 +119,22 @@ def get_candles(coin, refresh_key=0):
     ).mean()
 
     delta = df["close"].diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
 
-    rs = gain / loss.replace(0, np.nan)
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+
     df["RSI"] = 100 - (100 / (1 + rs))
-
-    df.loc[(loss == 0) & (gain > 0), "RSI"] = 100
-    df.loc[(gain == 0) & (loss > 0), "RSI"] = 0
-    df.loc[(gain == 0) & (loss == 0), "RSI"] = 50
+    df["RSI"] = df["RSI"].fillna(50)
 
     previous_close = df["close"].shift(1)
 
@@ -121,281 +149,275 @@ def get_candles(coin, refresh_key=0):
 
     df["ATR"] = tr.rolling(14).mean()
 
-    df = df.replace([np.inf, -np.inf], np.nan)
-    return df.dropna().reset_index(drop=True)
+    return df
 
 
-# -------------------------
-# تحليل العملات
-# -------------------------
+# -----------------------------
+# Signal calculation
+# -----------------------------
 
-def analyze_coin(coin, refresh_key=0):
-    try:
-        df = get_candles(coin, refresh_key)
+def analyze_coin(coin):
+    df = get_market_data(coin)
 
-        if df is None or len(df) < 25:
-            return None
-
-        last = df.iloc[-1]
-        previous = df.iloc[-2]
-
-        buy_score = 0
-        sell_score = 0
-
-        if last["EMA9"] > last["EMA21"]:
-            buy_score += 35
-        elif last["EMA9"] < last["EMA21"]:
-            sell_score += 35
-
-        if last["close"] > previous["close"]:
-            buy_score += 15
-        elif last["close"] < previous["close"]:
-            sell_score += 15
-
-        if 50 <= last["RSI"] <= 70:
-            buy_score += 30
-
-        if 30 <= last["RSI"] < 50:
-            sell_score += 30
-
-        if last["RSI"] < 30:
-            buy_score += 20
-
-        if last["RSI"] > 70:
-            sell_score += 20
-
-        if buy_score >= 60 and buy_score > sell_score:
-            signal = "BUY"
-            score = buy_score
-        elif sell_score >= 60 and sell_score > buy_score:
-            signal = "SELL"
-            score = sell_score
-        else:
-            signal = "WAIT"
-            score = max(buy_score, sell_score)
-
-        return {
-            "العملة": coin,
-            "السعر": float(last["close"]),
-            "RSI": round(float(last["RSI"]), 2),
-            "ATR": float(last["ATR"]),
-            "القوة": int(score),
-            "الإشارة": signal,
-            "data": df
-        }
-
-    except Exception:
+    if df is None:
         return None
 
+    df = calculate_indicators(df)
 
-# -------------------------
-# تسجيل تغير الإشارات
-# -------------------------
+    last = df.iloc[-1]
+    previous = df.iloc[-2]
 
-def process_signals(results):
-    previous = st.session_state.previous_signals
+    price = float(last["close"])
+    ema9 = float(last["EMA9"])
+    ema21 = float(last["EMA21"])
+    rsi = float(last["RSI"])
+    atr = float(last["ATR"]) if pd.notna(last["ATR"]) else 0
 
-    if not st.session_state.initialized:
-        for r in results:
-            previous[r["العملة"]] = r["الإشارة"]
+    score = 0
 
-        st.session_state.initialized = True
-        return
+    if ema9 > ema21:
+        score += 35
+    else:
+        score -= 35
 
-    for r in results:
-        coin = r["العملة"]
-        new_signal = r["الإشارة"]
-        old_signal = previous.get(coin)
+    if rsi > 50:
+        score += 20
+    else:
+        score -= 20
 
-        if old_signal is not None and old_signal != new_signal:
-            now = datetime.now(timezone.utc).strftime(
-                "%Y-%m-%d %H:%M UTC"
-            )
+    if price > ema9:
+        score += 20
+    else:
+        score -= 20
 
-            st.session_state.signal_history.insert(
-                0,
-                {
-                    "الوقت": now,
-                    "العملة": coin,
-                    "الإشارة السابقة": old_signal,
-                    "الإشارة الجديدة": new_signal,
-                    "السعر": r["السعر"]
-                }
-            )
+    if price > float(previous["close"]):
+        score += 15
+    else:
+        score -= 15
 
-            st.toast(
-                f"{coin}: تغيرت الإشارة من {old_signal} إلى {new_signal}"
-            )
+    if score >= 40:
+        signal = "BUY"
+    elif score <= -40:
+        signal = "SELL"
+    else:
+        signal = "WAIT"
 
-            positions = st.session_state.paper_positions
-            closed = st.session_state.closed_trades
+    confidence = min(95, abs(score))
 
-            current_position = positions.get(coin)
-
-            # إغلاق الصفقة عند ظهور إشارة معاكسة
-            if (
-                current_position is not None
-                and current_position["side"] != new_signal
-                and new_signal in ["BUY", "SELL"]
-            ):
-                entry = current_position["entry"]
-                qty = current_position["quantity"]
-                side = current_position["side"]
-
-                if side == "BUY":
-                    pnl = (r["السعر"] - entry) * qty
-                else:
-                    pnl = (entry - r["السعر"]) * qty
-
-                closed.insert(
-                    0,
-                    {
-                        "العملة": coin,
-                        "النوع": side,
-                        "سعر الدخول": entry,
-                        "سعر الخروج": r["السعر"],
-                        "الربح/الخسارة": pnl,
-                        "وقت الإغلاق": now
-                    }
-                )
-
-                del positions[coin]
-
-            # فتح صفقة افتراضية جديدة عند ظهور BUY أو SELL
-            if (
-                new_signal in ["BUY", "SELL"]
-                and coin not in positions
-            ):
-                positions[coin] = {
-                    "side": new_signal,
-                    "entry": r["السعر"],
-                    "quantity": paper_size / r["السعر"],
-                    "time": now
-                }
-
-        previous[coin] = new_signal
-
-
-# -------------------------
-# تشغيل الفحص
-# -------------------------
-
-st.subheader("🔎 ماسح العملات")
-
-col1, col2 = st.columns(2)
-
-with col1:
-    signal_filter = st.selectbox(
-        "فلترة الإشارات",
-        ["الكل", "BUY فقط", "SELL فقط", "WAIT فقط"]
-    )
-
-with col2:
-    refresh = st.button("🔄 تحديث الأسعار")
-
-if refresh:
-    st.cache_data.clear()
-
-refresh_key = (
-    int(datetime.now().timestamp()) if refresh else 0
-)
-
-st.info(
-    "مصدر البيانات Coinbase | إطار زمني 5 دقائق"
-)
-
-results = []
-progress = st.progress(0)
-status = st.empty()
-
-with ThreadPoolExecutor(max_workers=4) as executor:
-    futures = {
-        executor.submit(analyze_coin, coin, refresh_key): coin
-        for coin in COINS
+    return {
+        "coin": coin,
+        "price": price,
+        "signal": signal,
+        "score": score,
+        "confidence": confidence,
+        "rsi": rsi,
+        "ema9": ema9,
+        "ema21": ema21,
+        "atr": atr,
+        "df": df
     }
 
-    completed = 0
 
-    for future in as_completed(futures):
-        completed += 1
-        status.write(
-            f"فحص {futures[future]} "
-            f"({completed}/{len(COINS)})"
+# -----------------------------
+# Paper trading
+# -----------------------------
+
+def open_paper_position(coin, signal, price):
+    if coin in st.session_state.paper_positions:
+        return
+
+    if signal not in ["BUY", "SELL"]:
+        return
+
+    st.session_state.paper_positions[coin] = {
+        "coin": coin,
+        "direction": signal,
+        "entry_price": price,
+        "entry_time": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+    }
+
+
+def close_paper_position(coin, price, reason):
+    positions = st.session_state.paper_positions
+
+    if coin not in positions:
+        return
+
+    position = positions.pop(coin)
+
+    entry = position["entry_price"]
+    direction = position["direction"]
+
+    if direction == "BUY":
+        pnl_percent = ((price - entry) / entry) * 100
+    else:
+        pnl_percent = ((entry - price) / entry) * 100
+
+    trade = {
+        "coin": coin,
+        "direction": direction,
+        "entry_price": entry,
+        "exit_price": price,
+        "pnl_percent": pnl_percent,
+        "reason": reason,
+        "entry_time": position["entry_time"],
+        "exit_time": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+    }
+
+    st.session_state.closed_trades.append(trade)
+
+
+def update_paper_trading(result):
+    coin = result["coin"]
+    signal = result["signal"]
+    price = result["price"]
+
+    positions = st.session_state.paper_positions
+
+    if coin in positions:
+        current_direction = positions[coin]["direction"]
+
+        opposite = (
+            (current_direction == "BUY" and signal == "SELL")
+            or
+            (current_direction == "SELL" and signal == "BUY")
         )
 
-        result = future.result()
+        if opposite:
+            close_paper_position(
+                coin, price, "Opposite signal"
+            )
 
-        if result is not None:
-            results.append(result)
+    if coin not in positions and signal in ["BUY", "SELL"]:
+        open_paper_position(coin, signal, price)
 
-        progress.progress(completed / len(COINS))
 
-progress.empty()
-status.empty()
+# -----------------------------
+# Signal history and alerts
+# -----------------------------
+
+def record_signal(result):
+    coin = result["coin"]
+    signal = result["signal"]
+
+    previous = st.session_state.previous_signals.get(coin)
+
+    if previous is not None and previous != signal:
+        message = (
+            f"{coin}: تغيرت الإشارة من {previous} إلى {signal}"
+        )
+
+        st.session_state.signal_history.insert(
+            0,
+            {
+                "time": datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                "coin": coin,
+                "old_signal": previous,
+                "new_signal": signal
+            }
+        )
+
+        st.toast(message)
+
+    st.session_state.previous_signals[coin] = signal
+
+
+# -----------------------------
+# Interface
+# -----------------------------
+
+st.title("📊 AI Crypto Scalping Lab")
+
+st.caption(
+    "مختبر تحليل تجريبي للعملات الرقمية باستخدام بيانات السوق العامة."
+)
+
+st.warning(
+    "هذا المشروع للتجربة والتعليم فقط. "
+    "الإشارات ليست توصيات مالية ولا تمثل احتمالات نجاح حقيقية. "
+    "لا توجد صفقات حقيقية."
+)
+
+st.sidebar.header("⚙️ إعدادات الفحص")
+
+selected_coins = st.sidebar.multiselect(
+    "اختر العملات",
+    COINS,
+    default=COINS
+)
+
+if st.sidebar.button("🔄 تحديث البيانات"):
+    st.cache_data.clear()
+    st.rerun()
+
+st.sidebar.caption(
+    "الإطار الزمني: 5 دقائق"
+)
+
+# -----------------------------
+# Run analysis
+# -----------------------------
+
+if st.button("🚀 ابدأ فحص السوق", type="primary"):
+    results = []
+
+    progress = st.progress(0)
+    status = st.empty()
+
+    total = len(selected_coins)
+
+    if total == 0:
+        st.warning("اختر عملة واحدة على الأقل.")
+    else:
+        for index, coin in enumerate(selected_coins):
+            status.write(f"جاري فحص {coin}...")
+
+            result = analyze_coin(coin)
+
+            if result is not None:
+                results.append(result)
+
+                record_signal(result)
+                update_paper_trading(result)
+
+            progress.progress((index + 1) / total)
+
+        st.session_state.last_results = results
+
+        status.success(
+            f"انتهى الفحص. العملات المتاحة: {len(results)}"
+        )
+
+# -----------------------------
+# Display results
+# -----------------------------
+
+results = st.session_state.get("last_results", [])
 
 if results:
+    st.subheader("📈 نتائج تحليل السوق")
 
-    results.sort(
-        key=lambda x: x["القوة"],
-        reverse=True
-    )
+    table_data = []
 
-    process_signals(results)
+    for result in results:
+        table_data.append({
+            "العملة": result["coin"],
+            "السعر": result["price"],
+            "الإشارة": result["signal"],
+            "الدرجة": result["score"],
+            "الدرجة المطلقة": result["confidence"],
+            "RSI": round(result["rsi"], 2),
+            "EMA 9": round(result["ema9"], 6),
+            "EMA 21": round(result["ema21"], 6)
+        })
 
-    buys = sum(r["الإشارة"] == "BUY" for r in results)
-    sells = sum(r["الإشارة"] == "SELL" for r in results)
-    waits = sum(r["الإشارة"] == "WAIT" for r in results)
-
-    st.success(
-        f"تم تحليل {len(results)} عملة بنجاح"
-    )
-
-    a, b, c, d = st.columns(4)
-    a.metric("العملات", len(results))
-    b.metric("BUY", buys)
-    c.metric("SELL", sells)
-    d.metric("WAIT", waits)
-
-    # -------------------------
-    # أفضل الفرص
-    # -------------------------
-
-    st.subheader("🏆 أفضل 5 فرص فنية")
-
-    for r in results[:5]:
-        st.write(
-            f"**{r['العملة']}** | "
-            f"{r['الإشارة']} | "
-            f"{r['القوة']}/80 | "
-            f"${r['السعر']:.8f}"
-        )
-
-    # -------------------------
-    # جدول العملات
-    # -------------------------
-
-    st.subheader("📋 جدول العملات")
-
-    if signal_filter == "BUY فقط":
-        filtered = [r for r in results if r["الإشارة"] == "BUY"]
-    elif signal_filter == "SELL فقط":
-        filtered = [r for r in results if r["الإشارة"] == "SELL"]
-    elif signal_filter == "WAIT فقط":
-        filtered = [r for r in results if r["الإشارة"] == "WAIT"]
-    else:
-        filtered = results
-
-    table = pd.DataFrame([
-        {
-            "العملة": r["العملة"],
-            "السعر USD": r["السعر"],
-            "RSI": r["RSI"],
-            "ATR": r["ATR"],
-            "القوة": r["القوة"],
-            "الإشارة": r["الإشارة"]
-        }
-        for r in filtered
-    ])
+    table = pd.DataFrame(table_data)
 
     st.dataframe(
         table,
@@ -403,57 +425,83 @@ if results:
         hide_index=True
     )
 
-    # -------------------------
-    # الرسم البياني
-    # -------------------------
-
-    st.subheader("📊 التحليل الفني")
-
-    selected_coin = st.selectbox(
-        "اختر العملة",
-        [r["العملة"] for r in results]
+    buy_count = sum(
+        1 for r in results if r["signal"] == "BUY"
     )
 
-    selected = next(
-        r for r in results
-        if r["العملة"] == selected_coin
+    sell_count = sum(
+        1 for r in results if r["signal"] == "SELL"
     )
 
-    df = selected["data"]
+    wait_count = sum(
+        1 for r in results if r["signal"] == "WAIT"
+    )
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric("BUY", buy_count)
+    c2.metric("SELL", sell_count)
+    c3.metric("WAIT", wait_count)
+
+    st.subheader("⭐ أقوى الإشارات حسب الدرجة")
+
+    strongest = sorted(
+        results,
+        key=lambda x: x["confidence"],
+        reverse=True
+    )[:5]
+
+    for result in strongest:
+        st.write(
+            f"**{result['coin']}** — "
+            f"{result['signal']} — "
+            f"الدرجة: {result['confidence']}"
+        )
+
+    st.subheader("📉 الرسم البياني")
+
+    chart_coin = st.selectbox(
+        "اختر عملة للرسم",
+        [r["coin"] for r in results]
+    )
+
+    selected_result = next(
+        r for r in results if r["coin"] == chart_coin
+    )
+
+    chart_df = selected_result["df"].tail(80)
 
     fig = go.Figure()
 
     fig.add_trace(
-        go.Candlestick(
-            x=pd.to_datetime(df["time"], unit="s"),
-            open=df["open"],
-            high=df["high"],
-            low=df["low"],
-            close=df["close"],
-            name="السعر"
+        go.Scatter(
+            x=chart_df["time"],
+            y=chart_df["close"],
+            name="Price"
         )
     )
 
     fig.add_trace(
         go.Scatter(
-            x=pd.to_datetime(df["time"], unit="s"),
-            y=df["EMA9"],
+            x=chart_df["time"],
+            y=chart_df["EMA9"],
             name="EMA 9"
         )
     )
 
     fig.add_trace(
         go.Scatter(
-            x=pd.to_datetime(df["time"], unit="s"),
-            y=df["EMA21"],
+            x=chart_df["time"],
+            y=chart_df["EMA21"],
             name="EMA 21"
         )
     )
 
     fig.update_layout(
-        title=f"{selected_coin}/USD",
-        height=450,
-        xaxis_rangeslider_visible=False
+        title=f"{chart_coin} - 5 Minute Chart",
+        xaxis_title="Time",
+        yaxis_title="Price",
+        height=450
     )
 
     st.plotly_chart(
@@ -461,153 +509,95 @@ if results:
         use_container_width=True
     )
 
-    st.write(f"الإشارة الحالية: **{selected['الإشارة']}**")
-    st.write(f"القوة الفنية: **{selected['القوة']}/80**")
-    st.write(f"RSI: **{selected['RSI']}**")
+# -----------------------------
+# Open paper positions
+# -----------------------------
 
-    # -------------------------
-    # سجل تغير الإشارات
-    # -------------------------
+st.divider()
+st.subheader("💼 الصفقات الافتراضية المفتوحة")
 
-    st.subheader("🔔 سجل التنبيهات")
+positions = list(
+    st.session_state.paper_positions.values()
+)
 
-    if st.session_state.signal_history:
-        st.dataframe(
-            pd.DataFrame(
-                st.session_state.signal_history
-            ),
-            use_container_width=True,
-            hide_index=True
-        )
-    else:
-        st.info(
-            "لم تتغير أي إشارة منذ بدء المراقبة."
-        )
+if positions:
+    st.dataframe(
+        pd.DataFrame(positions),
+        use_container_width=True,
+        hide_index=True
+    )
+else:
+    st.info("لا توجد صفقات افتراضية مفتوحة حالياً.")
 
-    # -------------------------
-    # الصفقات المفتوحة
-    # -------------------------
+# -----------------------------
+# Closed trades
+# -----------------------------
 
-    st.subheader("📂 الصفقات التجريبية المفتوحة")
+st.subheader("📚 سجل الصفقات المغلقة")
 
-    positions = st.session_state.paper_positions
+closed = st.session_state.closed_trades
 
-    if positions:
-        open_rows = []
+if closed:
+    closed_df = pd.DataFrame(closed)
 
-        for coin, pos in positions.items():
-            current = next(
-                (r["السعر"] for r in results if r["العملة"] == coin),
-                pos["entry"]
-            )
-
-            if pos["side"] == "BUY":
-                unrealized = (
-                    current - pos["entry"]
-                ) * pos["quantity"]
-            else:
-                unrealized = (
-                    pos["entry"] - current
-                ) * pos["quantity"]
-
-            open_rows.append({
-                "العملة": coin,
-                "النوع": pos["side"],
-                "سعر الدخول": pos["entry"],
-                "السعر الحالي": current,
-                "الربح/الخسارة غير المحققة": unrealized
-            })
-
-        st.dataframe(
-            pd.DataFrame(open_rows),
-            use_container_width=True,
-            hide_index=True
-        )
-    else:
-        st.info(
-            "لا توجد صفقات تجريبية مفتوحة."
-        )
-
-    # -------------------------
-    # الصفقات المغلقة
-    # -------------------------
-
-    st.subheader("📚 سجل الصفقات التجريبية المغلقة")
-
-    closed = st.session_state.closed_trades
-
-    if closed:
-        closed_df = pd.DataFrame(closed)
-
-        st.dataframe(
-            closed_df,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        total_pnl = sum(
-            trade["الربح/الخسارة"]
-            for trade in closed
-        )
-
-        st.metric(
-            "صافي الربح/الخسارة التجريبي",
-            f"${total_pnl:.2f}"
-        )
-    else:
-        st.info(
-            "ستظهر الصفقات هنا بعد إغلاقها بإشارة معاكسة."
-        )
-
-    # -------------------------
-    # إدارة المخاطر
-    # -------------------------
-
-    st.subheader("🛡️ محاكاة إدارة المخاطر")
-
-    capital = st.number_input(
-        "رأس المال الافتراضي بالدولار",
-        min_value=10.0,
-        value=1000.0,
-        step=100.0
+    st.dataframe(
+        closed_df,
+        use_container_width=True,
+        hide_index=True
     )
 
-    risk_percent = st.slider(
-        "نسبة المخاطرة %",
-        min_value=0.1,
-        max_value=2.0,
-        value=1.0,
-        step=0.1
+    total_pnl = sum(
+        trade["pnl_percent"] for trade in closed
     )
 
-    risk_amount = capital * risk_percent / 100
-    stop_distance = selected["ATR"] * 1.5
-
-    if stop_distance > 0:
-        quantity = risk_amount / stop_distance
-
-        st.metric("المخاطرة الافتراضية", f"${risk_amount:.2f}")
-        st.metric("مسافة وقف الخسارة", f"${stop_distance:.8f}")
-        st.metric("الكمية النظرية", f"{quantity:.6f}")
-
-    st.caption(
-        "الأرباح والخسائر هنا لا تشمل الرسوم أو الانزلاق السعري."
+    wins = sum(
+        1 for trade in closed
+        if trade["pnl_percent"] > 0
     )
+
+    losses = sum(
+        1 for trade in closed
+        if trade["pnl_percent"] < 0
+    )
+
+    a, b, c = st.columns(3)
+
+    a.metric("مجموع نسب الربح والخسارة", f"{total_pnl:.2f}%")
+    b.metric("الصفقات الرابحة", wins)
+    c.metric("الصفقات الخاسرة", losses)
 
 else:
-    st.error(
-        "تعذر جلب بيانات العملات. حاول التحديث لاحقاً."
+    st.info("لم يتم إغلاق أي صفقة افتراضية بعد.")
+
+# -----------------------------
+# Signal alerts history
+# -----------------------------
+
+st.subheader("🔔 سجل تغيّر الإشارات")
+
+history = st.session_state.signal_history
+
+if history:
+    st.dataframe(
+        pd.DataFrame(history),
+        use_container_width=True,
+        hide_index=True
     )
+else:
+    st.info(
+        "لا توجد تغيّرات مسجلة بعد. "
+        "تظهر التنبيهات عند تغيّر الإشارة بين عمليات الفحص."
+    )
+
+# -----------------------------
+# Footer
+# -----------------------------
 
 st.divider()
 
-st.warning(
-    "هذا مختبر تعليمي تجريبي. إشارات BUY وSELL ليست توصيات. "
-    "البيع هنا محاكاة لمركز افتراضي، وليس بيعاً حقيقياً أو اقتراضاً. "
-    "لا ينفذ التطبيق أي أوامر تداول."
-)
-
 st.caption(
-    "سجل الإشارات والصفقات محفوظ في جلسة التطبيق الحالية فقط، "
-    "وقد يُمسح عند إعادة تشغيل التطبيق أو انتهاء الجلسة."
+    "البيانات من Coinbase Public API. "
+    "الفحص يعتمد على شموع 5 دقائق. "
+    "النتائج تجريبية ولا تشمل الرسوم أو الانزلاق السعري. "
+    "السجلات محفوظة داخل جلسة التطبيق فقط."
 )

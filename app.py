@@ -109,3 +109,182 @@ def analyze_coin(coin):
 
     except Exception:
         return None
+st.divider()
+st.subheader("🔎 ماسح العملات الرقمية")
+
+col1, col2 = st.columns(2)
+
+with col1:
+    selected_interval = st.selectbox(
+        "الفاصل الزمني",
+        ["5 دقائق"],
+        index=0
+    )
+
+with col2:
+    if st.button("🔄 تحديث الأسعار"):
+        st.cache_data.clear()
+        st.rerun()
+
+st.info("يجري فحص العملات المتاحة على Coinbase مقابل الدولار USD.")
+
+results = []
+
+progress = st.progress(0)
+status = st.empty()
+
+with ThreadPoolExecutor(max_workers=4) as executor:
+    futures = {
+        executor.submit(analyze_coin, coin): coin
+        for coin in COINS
+    }
+
+    completed = 0
+
+    for future in as_completed(futures):
+        completed += 1
+        coin = futures[future]
+
+        status.write(f"فحص {coin} ...")
+
+        result = future.result()
+
+        if result is not None:
+            results.append(result)
+
+        progress.progress(completed / len(COINS))
+
+progress.empty()
+status.empty()
+
+if results:
+    results.sort(
+        key=lambda x: x["القوة"],
+        reverse=True
+    )
+
+    table_data = pd.DataFrame([
+        {
+            "العملة": r["العملة"],
+            "السعر USD": round(r["السعر"], 6),
+            "RSI": r["RSI"],
+            "ATR": r["ATR"],
+            "القوة": r["القوة"],
+            "الإشارة": r["الإشارة"]
+        }
+        for r in results
+    ])
+
+    st.success(f"تم تحليل {len(results)} عملة بنجاح")
+
+    st.dataframe(
+        table_data,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.subheader("📊 تحليل العملة المختارة")
+
+    selected_coin = st.selectbox(
+        "اختر العملة",
+        [r["العملة"] for r in results]
+    )
+
+    selected = next(
+        r for r in results
+        if r["العملة"] == selected_coin
+    )
+
+    df = selected["data"]
+
+    fig = go.Figure()
+
+    fig.add_trace(go.Candlestick(
+        x=pd.to_datetime(df["time"], unit="s"),
+        open=df["open"],
+        high=df["high"],
+        low=df["low"],
+        close=df["close"],
+        name="السعر"
+    ))
+
+    fig.add_trace(go.Scatter(
+        x=pd.to_datetime(df["time"], unit="s"),
+        y=df["EMA9"],
+        name="EMA 9"
+    ))
+
+    fig.add_trace(go.Scatter(
+        x=pd.to_datetime(df["time"], unit="s"),
+        y=df["EMA21"],
+        name="EMA 21"
+    ))
+
+    fig.update_layout(
+        title=f"{selected_coin}/USD",
+        xaxis_title="الوقت",
+        yaxis_title="السعر",
+        xaxis_rangeslider_visible=False,
+        height=450
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    st.subheader("🛡️ محاكاة إدارة المخاطر")
+
+    capital = st.number_input(
+        "رأس المال الافتراضي بالدولار",
+        min_value=10.0,
+        value=1000.0,
+        step=100.0
+    )
+
+    risk_percent = st.slider(
+        "نسبة المخاطرة الافتراضية %",
+        min_value=0.1,
+        max_value=2.0,
+        value=1.0,
+        step=0.1
+    )
+
+    risk_amount = capital * risk_percent / 100
+    stop_distance = selected["ATR"] * 1.5
+
+    if stop_distance > 0:
+        quantity = risk_amount / stop_distance
+
+        st.metric(
+            "المبلغ المعرض للمخاطرة",
+            f"${risk_amount:.2f}"
+        )
+
+        st.metric(
+            "مسافة وقف الخسارة الافتراضية",
+            f"${stop_distance:.6f}"
+        )
+
+        st.metric(
+            "الكمية النظرية",
+            f"{quantity:.6f}"
+        )
+
+    st.caption(
+        "هذه حسابات تعليمية افتراضية وليست أوامر تداول."
+    )
+
+else:
+    st.warning(
+        "لم يتم الحصول على بيانات. قد تكون بعض الأزواج غير متاحة "
+        "أو أن خدمة البيانات لا تستجيب حالياً."
+    )
+
+st.divider()
+
+st.caption(
+    "تنبيه: درجة القوة فرز فني تجريبي وليست احتمال نجاح أو توصية استثمارية. "
+    "التطبيق لا ينفذ صفقات حقيقية."
+)
+

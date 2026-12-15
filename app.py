@@ -33,6 +33,8 @@ defaults = {
     "paper_positions": {},
     "closed_trades": [],
     "last_results": [],
+    "paper_balance": 1000.0,
+    "trade_size": 50.0,
     "last_scan_time": None
 }
 
@@ -44,7 +46,7 @@ for key, value in defaults.items():
         )
 
 # -----------------------------
-# Automatic screen refresh
+# Automatic refresh
 # -----------------------------
 
 st_autorefresh(
@@ -60,17 +62,11 @@ st_autorefresh(
 def get_market_data(coin):
     url = f"{API_URL}/products/{coin}-USD/candles"
 
-    params = {"granularity": 300}
-
-    headers = {
-        "User-Agent": "Crypto-Scalping-Lab"
-    }
-
     try:
         response = requests.get(
             url,
-            params=params,
-            headers=headers,
+            params={"granularity": 300},
+            headers={"User-Agent": "Crypto-Scalping-Lab"},
             timeout=15
         )
 
@@ -90,12 +86,8 @@ def get_market_data(coin):
 
         df = df.sort_values("time").reset_index(drop=True)
 
-        for col in [
-            "low", "high", "open", "close", "volume"
-        ]:
-            df[col] = pd.to_numeric(
-                df[col], errors="coerce"
-            )
+        for col in ["low", "high", "open", "close", "volume"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
         df["time"] = pd.to_datetime(
             df["time"], unit="s", utc=True
@@ -222,35 +214,56 @@ def analyze_coin(coin):
     }
 
 # -----------------------------
-# Signal history
+# Portfolio calculations
 # -----------------------------
 
-def record_signal(result):
-    coin = result["coin"]
-    signal = result["signal"]
+def position_pnl(position, current_price):
+    entry = float(position["entry_price"])
+    units = float(position["units"])
 
-    previous = st.session_state.previous_signals.get(coin)
+    if position["direction"] == "BUY":
+        return (current_price - entry) * units
 
-    if previous is not None and previous != signal:
-        message = (
-            f"{coin}: تغيرت الإشارة من {previous} إلى {signal}"
+    return (entry - current_price) * units
+
+
+def get_locked_capital():
+    return sum(
+        float(position.get("notional", 0))
+        for position in st.session_state.paper_positions.values()
+    )
+
+
+def get_available_balance():
+    return (
+        st.session_state.paper_balance
+        - get_locked_capital()
+    )
+
+
+def get_unrealized_pnl():
+    prices = {
+        r["coin"]: r["price"]
+        for r in st.session_state.last_results
+    }
+
+    total = 0.0
+
+    for coin, position in st.session_state.paper_positions.items():
+        price = prices.get(
+            coin,
+            float(position["entry_price"])
         )
+        total += position_pnl(position, price)
 
-        st.session_state.signal_history.insert(
-            0,
-            {
-                "time": datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                ),
-                "coin": coin,
-                "old_signal": previous,
-                "new_signal": signal
-            }
-        )
+    return total
 
-        st.toast(message)
 
-    st.session_state.previous_signals[coin] = signal
+def get_portfolio_value():
+    return (
+        st.session_state.paper_balance
+        + get_unrealized_pnl()
+    )
 
 # -----------------------------
 # Paper trading
@@ -263,14 +276,24 @@ def open_paper_position(coin, signal, price):
     if signal not in ["BUY", "SELL"]:
         return
 
+    amount = float(st.session_state.trade_size)
+
+    if get_available_balance() < amount:
+        return
+
+    units = amount / price
+
     st.session_state.paper_positions[coin] = {
         "coin": coin,
         "direction": signal,
         "entry_price": price,
+        "notional": amount,
+        "units": units,
         "entry_time": datetime.now(timezone.utc).strftime(
             "%Y-%m-%d %H:%M:%S"
         )
     }
+
 
 def close_paper_position(coin, price, reason):
     positions = st.session_state.paper_positions
@@ -280,22 +303,27 @@ def close_paper_position(coin, price, reason):
 
     position = positions.pop(coin)
 
-    entry = position["entry_price"]
-    direction = position["direction"]
+    pnl = position_pnl(position, price)
 
-    if direction == "BUY":
-        pnl = ((price - entry) / entry) * 100
-    else:
-        pnl = ((entry - price) / entry) * 100
+    st.session_state.paper_balance += pnl
+
+    notional = float(position.get("notional", 0))
+
+    pnl_percent = (
+        (pnl / notional) * 100
+        if notional > 0 else 0
+    )
 
     st.session_state.closed_trades.insert(
         0,
         {
             "coin": coin,
-            "direction": direction,
-            "entry_price": entry,
+            "direction": position["direction"],
+            "entry_price": position["entry_price"],
             "exit_price": price,
-            "pnl_percent": pnl,
+            "investment": notional,
+            "pnl_usd": pnl,
+            "pnl_percent": pnl_percent,
             "reason": reason,
             "entry_time": position["entry_time"],
             "exit_time": datetime.now(timezone.utc).strftime(
@@ -303,6 +331,7 @@ def close_paper_position(coin, price, reason):
             )
         }
     )
+
 
 def update_paper_trading(result):
     coin = result["coin"]
@@ -325,8 +354,37 @@ def update_paper_trading(result):
                 coin, price, "Opposite signal"
             )
 
-    if coin not in positions and signal in ["BUY", "SELL"]:
+    if coin not in st.session_state.paper_positions:
         open_paper_position(coin, signal, price)
+
+# -----------------------------
+# Signal history
+# -----------------------------
+
+def record_signal(result):
+    coin = result["coin"]
+    signal = result["signal"]
+
+    previous = st.session_state.previous_signals.get(coin)
+
+    if previous is not None and previous != signal:
+        st.session_state.signal_history.insert(
+            0,
+            {
+                "time": datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                "coin": coin,
+                "old_signal": previous,
+                "new_signal": signal
+            }
+        )
+
+        st.toast(
+            f"{coin}: {previous} → {signal}"
+        )
+
+    st.session_state.previous_signals[coin] = signal
 
 # -----------------------------
 # Sidebar
@@ -340,13 +398,23 @@ selected_coins = st.sidebar.multiselect(
     default=COINS
 )
 
-if st.sidebar.button("🔄 مسح التخزين وتحديث البيانات"):
+st.sidebar.subheader("💵 إعدادات المحفظة")
+
+st.sidebar.number_input(
+    "حجم الصفقة بالدولار",
+    min_value=10.0,
+    max_value=1000.0,
+    step=10.0,
+    key="trade_size"
+)
+
+if st.sidebar.button("🔄 تحديث بيانات السوق"):
     st.cache_data.clear()
     st.rerun()
 
 st.sidebar.caption("إطار الشموع: 5 دقائق")
 st.sidebar.caption("تحديث الشاشة: كل ثانية")
-st.sidebar.caption("تحديث بيانات المصدر: كل 5 ثوانٍ تقريباً")
+st.sidebar.caption("جلب بيانات المصدر: كل 5 ثوانٍ تقريباً")
 
 # -----------------------------
 # Main interface
@@ -359,8 +427,8 @@ st.caption(
 )
 
 st.warning(
-    "التطبيق للتجربة فقط. الإشارات ليست توصيات مالية "
-    "ولا تمثل احتمالات نجاح حقيقية. لا توجد صفقات حقيقية."
+    "تداول افتراضي فقط. لا توجد صفقات حقيقية. "
+    "الإشارات ليست توصيات مالية ولا تمثل احتمالات نجاح."
 )
 
 # -----------------------------
@@ -387,16 +455,59 @@ if selected_coins:
     progress.empty()
 
 st.session_state.last_results = results
+
 st.session_state.last_scan_time = datetime.now(
     timezone.utc
 ).strftime("%H:%M:%S UTC")
 
 st.caption(
-    f"آخر تحديث للواجهة: {st.session_state.last_scan_time}"
+    f"آخر تحديث: {st.session_state.last_scan_time}"
 )
 
 # -----------------------------
-# Results
+# Portfolio dashboard
+# -----------------------------
+
+st.divider()
+st.subheader("💰 المحفظة الافتراضية")
+
+balance = st.session_state.paper_balance
+locked = get_locked_capital()
+available = get_available_balance()
+unrealized = get_unrealized_pnl()
+portfolio_value = get_portfolio_value()
+
+c1, c2 = st.columns(2)
+c3, c4 = st.columns(2)
+
+c1.metric(
+    "رصيد المحفظة",
+    f"${balance:,.2f}"
+)
+
+c2.metric(
+    "الرصيد المحجوز في الصفقات",
+    f"${locked:,.2f}"
+)
+
+c3.metric(
+    "الرصيد المتاح",
+    f"${available:,.2f}"
+)
+
+c4.metric(
+    "قيمة المحفظة الحالية",
+    f"${portfolio_value:,.2f}",
+    delta=f"${unrealized:,.2f} ربح/خسارة مفتوحة"
+)
+
+st.caption(
+    "الرصيد الابتدائي: 1,000 دولار. "
+    "الرصيد يتغير فقط عند إغلاق الصفقات الافتراضية."
+)
+
+# -----------------------------
+# Market results
 # -----------------------------
 
 st.subheader("📈 نتائج تحليل السوق")
@@ -511,10 +622,7 @@ if results:
     )
 
 else:
-    st.info(
-        "لم تصل بيانات العملات بعد. "
-        "قد يكون زوج التداول غير متاح أو المصدر لم يستجب."
-    )
+    st.info("لا توجد بيانات متاحة حالياً.")
 
 # -----------------------------
 # Open positions
@@ -523,16 +631,39 @@ else:
 st.divider()
 st.subheader("💼 الصفقات الافتراضية المفتوحة")
 
-positions = list(
-    st.session_state.paper_positions.values()
-)
+positions = st.session_state.paper_positions
 
 if positions:
+    current_prices = {
+        r["coin"]: r["price"]
+        for r in results
+    }
+
+    open_rows = []
+
+    for coin, position in positions.items():
+        current_price = current_prices.get(
+            coin,
+            position["entry_price"]
+        )
+
+        pnl = position_pnl(position, current_price)
+
+        open_rows.append({
+            "العملة": coin,
+            "الاتجاه": position["direction"],
+            "سعر الدخول": position["entry_price"],
+            "السعر الحالي": current_price,
+            "قيمة الصفقة": position["notional"],
+            "الربح/الخسارة بالدولار": round(pnl, 4)
+        })
+
     st.dataframe(
-        pd.DataFrame(positions),
+        pd.DataFrame(open_rows),
         use_container_width=True,
         hide_index=True
     )
+
 else:
     st.info("لا توجد صفقات افتراضية مفتوحة حالياً.")
 
@@ -552,20 +683,20 @@ if closed:
     )
 
     total_pnl = sum(
-        trade["pnl_percent"] for trade in closed
+        trade["pnl_usd"] for trade in closed
     )
 
     wins = sum(
-        trade["pnl_percent"] > 0 for trade in closed
+        trade["pnl_usd"] > 0 for trade in closed
     )
 
     losses = sum(
-        trade["pnl_percent"] < 0 for trade in closed
+        trade["pnl_usd"] < 0 for trade in closed
     )
 
     a, b, c = st.columns(3)
 
-    a.metric("مجموع نسب الربح والخسارة", f"{total_pnl:.2f}%")
+    a.metric("إجمالي الربح/الخسارة", f"${total_pnl:.2f}")
     b.metric("الصفقات الرابحة", wins)
     c.metric("الصفقات الخاسرة", losses)
 
@@ -573,7 +704,7 @@ else:
     st.info("لم يتم إغلاق أي صفقة افتراضية بعد.")
 
 # -----------------------------
-# Signal alerts
+# Alerts
 # -----------------------------
 
 st.subheader("🔔 سجل تغيّر الإشارات")
@@ -596,9 +727,9 @@ else:
 st.divider()
 
 st.caption(
-    "مصدر البيانات: Coinbase Public API. "
-    "شموع 5 دقائق. تحديث الشاشة كل ثانية، "
-    "وتخزين بيانات السوق مؤقتاً لمدة 5 ثوانٍ. "
-    "السجلات محفوظة داخل جلسة التطبيق فقط. "
-    "النتائج لا تشمل الرسوم أو الانزلاق السعري."
+    "Coinbase Public API | شموع 5 دقائق | "
+    "تحديث الشاشة كل ثانية | "
+    "تخزين بيانات السوق المؤقت لمدة 5 ثوانٍ. "
+    "الأرباح والخسائر افتراضية ولا تشمل الرسوم أو الانزلاق السعري. "
+    "بيانات المحفظة محفوظة داخل جلسة التطبيق فقط."
 )

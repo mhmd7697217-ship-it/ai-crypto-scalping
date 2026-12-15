@@ -5,6 +5,7 @@ import numpy as np
 import requests
 import plotly.graph_objects as go
 from datetime import datetime, timezone
+from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(
     page_title="AI Crypto Scalping Lab",
@@ -23,7 +24,7 @@ COINS = [
 API_URL = "https://api.exchange.coinbase.com"
 
 # -----------------------------
-# Session state initialization
+# Session state
 # -----------------------------
 
 defaults = {
@@ -31,7 +32,8 @@ defaults = {
     "signal_history": [],
     "paper_positions": {},
     "closed_trades": [],
-    "initialized": False
+    "last_results": [],
+    "last_scan_time": None
 }
 
 for key, value in defaults.items():
@@ -42,16 +44,23 @@ for key, value in defaults.items():
         )
 
 # -----------------------------
-# Data collection
+# Automatic screen refresh
 # -----------------------------
 
-@st.cache_data(ttl=60)
+st_autorefresh(
+    interval=1000,
+    key="automatic_refresh"
+)
+
+# -----------------------------
+# Market data
+# -----------------------------
+
+@st.cache_data(ttl=5)
 def get_market_data(coin):
     url = f"{API_URL}/products/{coin}-USD/candles"
 
-    params = {
-        "granularity": 300
-    }
+    params = {"granularity": 300}
 
     headers = {
         "User-Agent": "Crypto-Scalping-Lab"
@@ -81,11 +90,11 @@ def get_market_data(coin):
 
         df = df.sort_values("time").reset_index(drop=True)
 
-        for column in [
+        for col in [
             "low", "high", "open", "close", "volume"
         ]:
-            df[column] = pd.to_numeric(
-                df[column], errors="coerce"
+            df[col] = pd.to_numeric(
+                df[col], errors="coerce"
             )
 
         df["time"] = pd.to_datetime(
@@ -102,9 +111,8 @@ def get_market_data(coin):
     except Exception:
         return None
 
-
 # -----------------------------
-# Technical indicators
+# Indicators
 # -----------------------------
 
 def calculate_indicators(df):
@@ -133,8 +141,9 @@ def calculate_indicators(df):
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
 
-    df["RSI"] = 100 - (100 / (1 + rs))
-    df["RSI"] = df["RSI"].fillna(50)
+    df["RSI"] = (
+        100 - (100 / (1 + rs))
+    ).fillna(50)
 
     previous_close = df["close"].shift(1)
 
@@ -151,9 +160,8 @@ def calculate_indicators(df):
 
     return df
 
-
 # -----------------------------
-# Signal calculation
+# Analysis
 # -----------------------------
 
 def analyze_coin(coin):
@@ -171,7 +179,6 @@ def analyze_coin(coin):
     ema9 = float(last["EMA9"])
     ema21 = float(last["EMA21"])
     rsi = float(last["RSI"])
-    atr = float(last["ATR"]) if pd.notna(last["ATR"]) else 0
 
     score = 0
 
@@ -202,102 +209,20 @@ def analyze_coin(coin):
     else:
         signal = "WAIT"
 
-    confidence = min(95, abs(score))
-
     return {
         "coin": coin,
         "price": price,
         "signal": signal,
         "score": score,
-        "confidence": confidence,
+        "confidence": min(95, abs(score)),
         "rsi": rsi,
         "ema9": ema9,
         "ema21": ema21,
-        "atr": atr,
         "df": df
     }
 
-
 # -----------------------------
-# Paper trading
-# -----------------------------
-
-def open_paper_position(coin, signal, price):
-    if coin in st.session_state.paper_positions:
-        return
-
-    if signal not in ["BUY", "SELL"]:
-        return
-
-    st.session_state.paper_positions[coin] = {
-        "coin": coin,
-        "direction": signal,
-        "entry_price": price,
-        "entry_time": datetime.now(timezone.utc).strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
-    }
-
-
-def close_paper_position(coin, price, reason):
-    positions = st.session_state.paper_positions
-
-    if coin not in positions:
-        return
-
-    position = positions.pop(coin)
-
-    entry = position["entry_price"]
-    direction = position["direction"]
-
-    if direction == "BUY":
-        pnl_percent = ((price - entry) / entry) * 100
-    else:
-        pnl_percent = ((entry - price) / entry) * 100
-
-    trade = {
-        "coin": coin,
-        "direction": direction,
-        "entry_price": entry,
-        "exit_price": price,
-        "pnl_percent": pnl_percent,
-        "reason": reason,
-        "entry_time": position["entry_time"],
-        "exit_time": datetime.now(timezone.utc).strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
-    }
-
-    st.session_state.closed_trades.append(trade)
-
-
-def update_paper_trading(result):
-    coin = result["coin"]
-    signal = result["signal"]
-    price = result["price"]
-
-    positions = st.session_state.paper_positions
-
-    if coin in positions:
-        current_direction = positions[coin]["direction"]
-
-        opposite = (
-            (current_direction == "BUY" and signal == "SELL")
-            or
-            (current_direction == "SELL" and signal == "BUY")
-        )
-
-        if opposite:
-            close_paper_position(
-                coin, price, "Opposite signal"
-            )
-
-    if coin not in positions and signal in ["BUY", "SELL"]:
-        open_paper_position(coin, signal, price)
-
-
-# -----------------------------
-# Signal history and alerts
+# Signal history
 # -----------------------------
 
 def record_signal(result):
@@ -327,22 +252,85 @@ def record_signal(result):
 
     st.session_state.previous_signals[coin] = signal
 
+# -----------------------------
+# Paper trading
+# -----------------------------
+
+def open_paper_position(coin, signal, price):
+    if coin in st.session_state.paper_positions:
+        return
+
+    if signal not in ["BUY", "SELL"]:
+        return
+
+    st.session_state.paper_positions[coin] = {
+        "coin": coin,
+        "direction": signal,
+        "entry_price": price,
+        "entry_time": datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+    }
+
+def close_paper_position(coin, price, reason):
+    positions = st.session_state.paper_positions
+
+    if coin not in positions:
+        return
+
+    position = positions.pop(coin)
+
+    entry = position["entry_price"]
+    direction = position["direction"]
+
+    if direction == "BUY":
+        pnl = ((price - entry) / entry) * 100
+    else:
+        pnl = ((entry - price) / entry) * 100
+
+    st.session_state.closed_trades.insert(
+        0,
+        {
+            "coin": coin,
+            "direction": direction,
+            "entry_price": entry,
+            "exit_price": price,
+            "pnl_percent": pnl,
+            "reason": reason,
+            "entry_time": position["entry_time"],
+            "exit_time": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+        }
+    )
+
+def update_paper_trading(result):
+    coin = result["coin"]
+    signal = result["signal"]
+    price = result["price"]
+
+    positions = st.session_state.paper_positions
+
+    if coin in positions:
+        direction = positions[coin]["direction"]
+
+        opposite = (
+            (direction == "BUY" and signal == "SELL")
+            or
+            (direction == "SELL" and signal == "BUY")
+        )
+
+        if opposite:
+            close_paper_position(
+                coin, price, "Opposite signal"
+            )
+
+    if coin not in positions and signal in ["BUY", "SELL"]:
+        open_paper_position(coin, signal, price)
 
 # -----------------------------
-# Interface
+# Sidebar
 # -----------------------------
-
-st.title("📊 AI Crypto Scalping Lab")
-
-st.caption(
-    "مختبر تحليل تجريبي للعملات الرقمية باستخدام بيانات السوق العامة."
-)
-
-st.warning(
-    "هذا المشروع للتجربة والتعليم فقط. "
-    "الإشارات ليست توصيات مالية ولا تمثل احتمالات نجاح حقيقية. "
-    "لا توجد صفقات حقيقية."
-)
 
 st.sidebar.header("⚙️ إعدادات الفحص")
 
@@ -352,57 +340,68 @@ selected_coins = st.sidebar.multiselect(
     default=COINS
 )
 
-if st.sidebar.button("🔄 تحديث البيانات"):
+if st.sidebar.button("🔄 مسح التخزين وتحديث البيانات"):
     st.cache_data.clear()
     st.rerun()
 
-st.sidebar.caption(
-    "الإطار الزمني: 5 دقائق"
+st.sidebar.caption("إطار الشموع: 5 دقائق")
+st.sidebar.caption("تحديث الشاشة: كل ثانية")
+st.sidebar.caption("تحديث بيانات المصدر: كل 5 ثوانٍ تقريباً")
+
+# -----------------------------
+# Main interface
+# -----------------------------
+
+st.title("📊 AI Crypto Scalping Lab")
+
+st.caption(
+    "مختبر تجريبي لمتابعة وتحليل العملات الرقمية."
+)
+
+st.warning(
+    "التطبيق للتجربة فقط. الإشارات ليست توصيات مالية "
+    "ولا تمثل احتمالات نجاح حقيقية. لا توجد صفقات حقيقية."
 )
 
 # -----------------------------
-# Run analysis
+# Automatic analysis
 # -----------------------------
 
-if st.button("🚀 ابدأ فحص السوق", type="primary"):
-    results = []
+results = []
 
+if selected_coins:
     progress = st.progress(0)
-    status = st.empty()
 
-    total = len(selected_coins)
+    for index, coin in enumerate(selected_coins):
+        result = analyze_coin(coin)
 
-    if total == 0:
-        st.warning("اختر عملة واحدة على الأقل.")
-    else:
-        for index, coin in enumerate(selected_coins):
-            status.write(f"جاري فحص {coin}...")
+        if result is not None:
+            results.append(result)
+            record_signal(result)
+            update_paper_trading(result)
 
-            result = analyze_coin(coin)
-
-            if result is not None:
-                results.append(result)
-
-                record_signal(result)
-                update_paper_trading(result)
-
-            progress.progress((index + 1) / total)
-
-        st.session_state.last_results = results
-
-        status.success(
-            f"انتهى الفحص. العملات المتاحة: {len(results)}"
+        progress.progress(
+            (index + 1) / len(selected_coins)
         )
 
+    progress.empty()
+
+st.session_state.last_results = results
+st.session_state.last_scan_time = datetime.now(
+    timezone.utc
+).strftime("%H:%M:%S UTC")
+
+st.caption(
+    f"آخر تحديث للواجهة: {st.session_state.last_scan_time}"
+)
+
 # -----------------------------
-# Display results
+# Results
 # -----------------------------
 
-results = st.session_state.get("last_results", [])
+st.subheader("📈 نتائج تحليل السوق")
 
 if results:
-    st.subheader("📈 نتائج تحليل السوق")
-
     table_data = []
 
     for result in results:
@@ -411,30 +410,27 @@ if results:
             "السعر": result["price"],
             "الإشارة": result["signal"],
             "الدرجة": result["score"],
-            "الدرجة المطلقة": result["confidence"],
             "RSI": round(result["rsi"], 2),
-            "EMA 9": round(result["ema9"], 6),
-            "EMA 21": round(result["ema21"], 6)
+            "EMA 9": result["ema9"],
+            "EMA 21": result["ema21"]
         })
 
-    table = pd.DataFrame(table_data)
-
     st.dataframe(
-        table,
+        pd.DataFrame(table_data),
         use_container_width=True,
         hide_index=True
     )
 
     buy_count = sum(
-        1 for r in results if r["signal"] == "BUY"
+        r["signal"] == "BUY" for r in results
     )
 
     sell_count = sum(
-        1 for r in results if r["signal"] == "SELL"
+        r["signal"] == "SELL" for r in results
     )
 
     wait_count = sum(
-        1 for r in results if r["signal"] == "WAIT"
+        r["signal"] == "WAIT" for r in results
     )
 
     c1, c2, c3 = st.columns(3)
@@ -443,7 +439,7 @@ if results:
     c2.metric("SELL", sell_count)
     c3.metric("WAIT", wait_count)
 
-    st.subheader("⭐ أقوى الإشارات حسب الدرجة")
+    st.subheader("⭐ أقوى الإشارات")
 
     strongest = sorted(
         results,
@@ -458,6 +454,10 @@ if results:
             f"الدرجة: {result['confidence']}"
         )
 
+    # -------------------------
+    # Chart
+    # -------------------------
+
     st.subheader("📉 الرسم البياني")
 
     chart_coin = st.selectbox(
@@ -466,7 +466,8 @@ if results:
     )
 
     selected_result = next(
-        r for r in results if r["coin"] == chart_coin
+        r for r in results
+        if r["coin"] == chart_coin
     )
 
     chart_df = selected_result["df"].tail(80)
@@ -499,9 +500,9 @@ if results:
 
     fig.update_layout(
         title=f"{chart_coin} - 5 Minute Chart",
+        height=450,
         xaxis_title="Time",
-        yaxis_title="Price",
-        height=450
+        yaxis_title="Price"
     )
 
     st.plotly_chart(
@@ -509,8 +510,14 @@ if results:
         use_container_width=True
     )
 
+else:
+    st.info(
+        "لم تصل بيانات العملات بعد. "
+        "قد يكون زوج التداول غير متاح أو المصدر لم يستجب."
+    )
+
 # -----------------------------
-# Open paper positions
+# Open positions
 # -----------------------------
 
 st.divider()
@@ -538,10 +545,8 @@ st.subheader("📚 سجل الصفقات المغلقة")
 closed = st.session_state.closed_trades
 
 if closed:
-    closed_df = pd.DataFrame(closed)
-
     st.dataframe(
-        closed_df,
+        pd.DataFrame(closed),
         use_container_width=True,
         hide_index=True
     )
@@ -551,13 +556,11 @@ if closed:
     )
 
     wins = sum(
-        1 for trade in closed
-        if trade["pnl_percent"] > 0
+        trade["pnl_percent"] > 0 for trade in closed
     )
 
     losses = sum(
-        1 for trade in closed
-        if trade["pnl_percent"] < 0
+        trade["pnl_percent"] < 0 for trade in closed
     )
 
     a, b, c = st.columns(3)
@@ -570,7 +573,7 @@ else:
     st.info("لم يتم إغلاق أي صفقة افتراضية بعد.")
 
 # -----------------------------
-# Signal alerts history
+# Signal alerts
 # -----------------------------
 
 st.subheader("🔔 سجل تغيّر الإشارات")
@@ -584,10 +587,7 @@ if history:
         hide_index=True
     )
 else:
-    st.info(
-        "لا توجد تغيّرات مسجلة بعد. "
-        "تظهر التنبيهات عند تغيّر الإشارة بين عمليات الفحص."
-    )
+    st.info("لا توجد تغيّرات مسجلة حتى الآن.")
 
 # -----------------------------
 # Footer
@@ -596,8 +596,9 @@ else:
 st.divider()
 
 st.caption(
-    "البيانات من Coinbase Public API. "
-    "الفحص يعتمد على شموع 5 دقائق. "
-    "النتائج تجريبية ولا تشمل الرسوم أو الانزلاق السعري. "
-    "السجلات محفوظة داخل جلسة التطبيق فقط."
+    "مصدر البيانات: Coinbase Public API. "
+    "شموع 5 دقائق. تحديث الشاشة كل ثانية، "
+    "وتخزين بيانات السوق مؤقتاً لمدة 5 ثوانٍ. "
+    "السجلات محفوظة داخل جلسة التطبيق فقط. "
+    "النتائج لا تشمل الرسوم أو الانزلاق السعري."
 )
